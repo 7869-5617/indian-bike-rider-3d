@@ -759,6 +759,7 @@ export class BikeGameEngine {
     this.playerRig.flipGroup.rotation.set(0, 0, 0);
     this.playerRig.wheelieGroup.rotation.set(0, 0, 0);
     this.playerRig.steeringGroup.rotation.set(0, 0, 0);
+    this.playerRig.riderHead?.rotation.set(0, 0, 0);
     if (this.playerRig.nitroFlame) {
       this.playerRig.nitroFlame.visible = false;
     }
@@ -814,6 +815,7 @@ export class BikeGameEngine {
     this.playerRig.leanGroup.rotation.set(0, 0, 0);
     this.playerRig.flipGroup.rotation.set(0, 0, 0);
     this.playerRig.wheelieGroup.rotation.set(0, 0, 0);
+    this.playerRig.riderHead?.rotation.set(0, 0, 0);
     if (this.playerRig.nitroFlame) {
       this.playerRig.nitroFlame.visible = false;
     }
@@ -1290,6 +1292,11 @@ export class BikeGameEngine {
     this.playerRig.flipGroup.rotation.x = this.isAirborne
       ? this.airFlipAngle
       : THREE.MathUtils.damp(this.playerRig.flipGroup.rotation.x, 0, 14, dt);
+    if (this.playerRig.riderHead) {
+      this.playerRig.riderHead.rotation.y = this.leanVisual * 0.45;
+      this.playerRig.riderHead.rotation.x = -this.wheelieVisual * 0.48;
+      this.playerRig.riderHead.rotation.z = -this.leanVisual * 0.28;
+    }
 
     // Ground shadow fades slightly during jumps
     if (this.playerRig.shadowMesh) {
@@ -1473,6 +1480,11 @@ export class BikeGameEngine {
     this.playerRig.root.position.x = this.playerX;
     this.playerRig.leanGroup.rotation.z = -swaySlope;
     this.playerRig.steeringGroup.rotation.y = -swaySlope * 0.5;
+    if (this.playerRig.riderHead) {
+      this.playerRig.riderHead.rotation.y = -swaySlope * 0.4;
+      this.playerRig.riderHead.rotation.z = swaySlope * 0.25;
+      this.playerRig.riderHead.rotation.x = 0;
+    }
 
     for (let i = this.entities.length - 1; i >= 0; i--) {
       const ent = this.entities[i];

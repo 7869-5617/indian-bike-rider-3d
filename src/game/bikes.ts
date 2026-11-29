@@ -1,6 +1,7 @@
 import * as THREE from 'three';
 import { DRACOLoader } from 'three/addons/loaders/DRACOLoader.js';
 import { GLTFLoader } from 'three/addons/loaders/GLTFLoader.js';
+import { createSportbikeRider, RiderErgonomics } from './rider';
 import { BikeId, BikeSpec } from './types';
 
 THREE.Cache.enabled = true;
@@ -51,10 +52,13 @@ const DEFAULT_FLIP_PIVOT_Y = 0.62;
 
 const _boxA = new THREE.Box3();
 const _boxB = new THREE.Box3();
+const _boxC = new THREE.Box3();
 const _sizeA = new THREE.Vector3();
 const _sizeB = new THREE.Vector3();
 const _centerA = new THREE.Vector3();
 const _centerB = new THREE.Vector3();
+const _centerC = new THREE.Vector3();
+const _eulerA = new THREE.Euler();
 const _vertex = new THREE.Vector3();
 
 export function getBikeSpec(id: BikeId): BikeSpec {
@@ -139,6 +143,7 @@ export interface SportsBikeRig {
   brakeLightMat: THREE.MeshStandardMaterial | null;
   nitroFlame: THREE.Group | null;
   shadowMesh: THREE.Mesh | null;
+  riderHead?: THREE.Group;
   dispose: () => void;
 }
 
@@ -235,11 +240,48 @@ function detectForwardOrientationSign(
   return true;
 }
 
-function normalizeAndOrientGlbBike(rawScene: THREE.Group): {
+function clearRootTilt(rawScene: THREE.Group): void {
+  rawScene.position.set(0, 0, 0);
+  rawScene.rotation.set(0, 0, 0);
+  rawScene.quaternion.identity();
+  rawScene.scale.set(1, 1, 1);
+
+  // Strip any accidental X/Z roll or pitch baked into top-level scene wrappers
+  for (const child of rawScene.children) {
+    if (!child.children || child.children.length === 0) continue;
+    if (/wheel|fork|exhaust|handlebar|mirror|spoiler|visor/i.test(child.name)) continue;
+    _eulerA.setFromQuaternion(child.quaternion, 'YXZ');
+    if (Math.abs(_eulerA.x) > 0.0005 || Math.abs(_eulerA.z) > 0.0005) {
+      _eulerA.x = 0;
+      _eulerA.z = 0;
+      child.quaternion.setFromEuler(_eulerA);
+    }
+  }
+}
+
+function findWheelObject(root: THREE.Object3D, pattern: RegExp): THREE.Object3D | null {
+  let found: THREE.Object3D | null = null;
+  root.traverse((obj) => {
+    if (found || !obj.name) return;
+    if (pattern.test(obj.name)) {
+      found = obj;
+    }
+  });
+  return found;
+}
+
+function normalizeAndOrientGlbBike(
+  rawScene: THREE.Group,
+  spec: BikeSpec
+): {
   container: THREE.Group;
   rearAxleY: number;
   rearAxleZ: number;
+  ergonomics: RiderErgonomics;
+  frontWheelNode: THREE.Object3D | null;
+  rearWheelNode: THREE.Object3D | null;
 } {
+  clearRootTilt(rawScene);
   rawScene.updateMatrixWorld(true);
   _boxA.setFromObject(rawScene);
   if (_boxA.isEmpty()) {
@@ -268,6 +310,50 @@ function normalizeAndOrientGlbBike(rawScene: THREE.Group): {
     _boxA.getSize(_sizeA);
   }
 
+  // Guarantee zero X/Z tilt on root after yaw alignment
+  rawScene.rotation.x = 0;
+  rawScene.rotation.z = 0;
+  rawScene.updateMatrixWorld(true);
+
+  const frontWheelObj = findWheelObject(
+    rawScene,
+    /front.*wheel|wheel.*front|wheel.*f\b|front.*tyre|front.*tire/i
+  );
+  const rearWheelObj = findWheelObject(
+    rawScene,
+    /rear.*wheel|wheel.*rear|back.*wheel|wheel.*r\b|rear.*tyre|rear.*tire/i
+  );
+
+  // Straighten wheel-to-wheel yaw if needed and level X-pitch if tyre bottoms differ
+  if (frontWheelObj && rearWheelObj) {
+    _boxB.setFromObject(frontWheelObj);
+    _boxC.setFromObject(rearWheelObj);
+    if (!_boxB.isEmpty() && !_boxC.isEmpty()) {
+      _boxB.getCenter(_centerB);
+      _boxC.getCenter(_centerC);
+      const dz = _centerC.z - _centerB.z;
+      const dx = _centerB.x - _centerC.x;
+      if (dz > 0.2 && Math.abs(dx) > 0.002) {
+        rawScene.rotation.y += Math.atan2(dx, dz);
+        rawScene.updateMatrixWorld(true);
+        _boxB.setFromObject(frontWheelObj);
+        _boxC.setFromObject(rearWheelObj);
+        _boxB.getCenter(_centerB);
+        _boxC.getCenter(_centerC);
+      }
+
+      const wheelBottomDelta = _boxB.min.y - _boxC.min.y;
+      const spanZ = Math.abs(_centerC.z - _centerB.z);
+      if (spanZ > 0.2 && Math.abs(wheelBottomDelta) > 0.004) {
+        rawScene.rotation.x = Math.atan2(wheelBottomDelta, spanZ);
+        rawScene.updateMatrixWorld(true);
+      }
+    }
+  }
+
+  _boxA.setFromObject(rawScene);
+  _boxA.getSize(_sizeA);
+
   // 3. Uniform auto-scale to match real highway motorcycle scale (~2.08 m long, fitting road lanes cleanly)
   let scaleFactor = TARGET_BIKE_LENGTH / Math.max(_sizeA.z, 0.001);
   if (_sizeA.y * scaleFactor > 1.48) {
@@ -277,15 +363,28 @@ function normalizeAndOrientGlbBike(rawScene: THREE.Group): {
     scaleFactor = Math.min(scaleFactor, 0.96 / Math.max(_sizeA.x, 0.001));
   }
   const container = new THREE.Group();
+  container.rotation.set(0, 0, 0);
   container.add(rawScene);
   container.scale.setScalar(scaleFactor);
   container.updateMatrixWorld(true);
 
-  // 4. Center X & Z at origin, and place lowest tyre contact point flush on y = 0
+  // 4. Center X on wheel centerline (falling back to overall center), center Z at origin, and place tyres flush on y = 0
   _boxA.setFromObject(container);
   _boxA.getCenter(_centerA);
   _boxA.getSize(_sizeA);
-  container.position.set(-_centerA.x, -_boxA.min.y, -_centerA.z);
+
+  let centerX = _centerA.x;
+  if (frontWheelObj && rearWheelObj) {
+    _boxB.setFromObject(frontWheelObj);
+    _boxC.setFromObject(rearWheelObj);
+    if (!_boxB.isEmpty() && !_boxC.isEmpty()) {
+      _boxB.getCenter(_centerB);
+      _boxC.getCenter(_centerC);
+      centerX = (_centerB.x + _centerC.x) * 0.5;
+    }
+  }
+
+  container.position.set(-centerX, -_boxA.min.y, -_centerA.z);
   container.updateMatrixWorld(true);
 
   // 5. Enhance PBR lighting/shadow properties on loaded GLB meshes
@@ -312,11 +411,9 @@ function normalizeAndOrientGlbBike(rawScene: THREE.Group): {
   let rearAxleY = THREE.MathUtils.clamp(_sizeA.y * 0.285, 0.24, 0.38);
   let rearAxleZ = _sizeA.z * 0.345;
 
-  container.traverse((obj) => {
-    if (!obj.name) return;
-    if (/rear.*wheel|wheel.*rear|back.*wheel|wheel.*r\b|tire.*r\b|tyre.*r\b/i.test(obj.name)) {
-      _boxB.setFromObject(obj);
-      if (_boxB.isEmpty()) return;
+  if (rearWheelObj) {
+    _boxB.setFromObject(rearWheelObj);
+    if (!_boxB.isEmpty()) {
       _boxB.getSize(_sizeB);
       _boxB.getCenter(_centerB);
       if (
@@ -328,9 +425,46 @@ function normalizeAndOrientGlbBike(rawScene: THREE.Group): {
         rearAxleZ = THREE.MathUtils.clamp(_centerB.z, 0.42, _sizeA.z * 0.46);
       }
     }
-  });
+  }
 
-  return { container, rearAxleY, rearAxleZ };
+  const isDucati = spec.id === 'ducati-sf-v4';
+  const ergonomics: RiderErgonomics = isDucati
+    ? {
+        seatY: 0.836,
+        seatZ: 0.25,
+        gripX: 0.315,
+        gripY: 0.945,
+        gripZ: -0.415,
+        pegX: 0.22,
+        pegY: 0.39,
+        pegZ: 0.195,
+        torsoCrouchAngle: 0.56,
+      }
+    : {
+        seatY: 0.836,
+        seatZ: 0.25,
+        gripX: 0.275,
+        gripY: 0.9,
+        gripZ: -0.415,
+        pegX: 0.215,
+        pegY: 0.38,
+        pegZ: 0.21,
+        torsoCrouchAngle: 0.72,
+      };
+
+  const canSpinDirectly =
+    Math.abs(rawScene.rotation.y) < 0.02 &&
+    Math.abs(rawScene.rotation.x) < 0.02 &&
+    Math.abs(rawScene.rotation.z) < 0.02;
+
+  return {
+    container,
+    rearAxleY,
+    rearAxleZ,
+    ergonomics,
+    frontWheelNode: canSpinDirectly ? frontWheelObj : null,
+    rearWheelNode: canSpinDirectly ? rearWheelObj : null,
+  };
 }
 
 function createNitroFlameGroup(): THREE.Group {
@@ -476,10 +610,31 @@ export function createSportsBikeModel(
             return;
           }
           try {
-            const { container, rearAxleY, rearAxleZ } = normalizeAndOrientGlbBike(gltf.scene);
+            const {
+              container,
+              rearAxleY,
+              rearAxleZ,
+              ergonomics,
+              frontWheelNode,
+              rearWheelNode,
+            } = normalizeAndOrientGlbBike(gltf.scene, spec);
             wheelieGroup.position.set(0, rearAxleY - DEFAULT_FLIP_PIVOT_Y, rearAxleZ);
             pitchGroup.position.set(0, -rearAxleY, -rearAxleZ);
             modelSlot.add(container);
+
+            if (frontWheelNode instanceof THREE.Group) {
+              rig.frontWheel = frontWheelNode;
+            }
+            if (rearWheelNode instanceof THREE.Group) {
+              rig.rearWheel = rearWheelNode;
+            }
+
+            if (options.withRider) {
+              const rider = createSportbikeRider(spec, ergonomics);
+              pitchGroup.add(rider.group);
+              rig.riderHead = rider.headGroup;
+            }
+
             onReady?.();
           } catch (normErr) {
             console.warn(`Failed to normalize GLB model at ${spec.modelUrl}:`, normErr);
