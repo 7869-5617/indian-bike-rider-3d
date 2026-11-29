@@ -251,9 +251,11 @@ function clearRootTilt(rawScene: THREE.Group): void {
     if (!child.children || child.children.length === 0) continue;
     if (/wheel|fork|exhaust|handlebar|mirror|spoiler|visor/i.test(child.name)) continue;
     _eulerA.setFromQuaternion(child.quaternion, 'YXZ');
-    if (Math.abs(_eulerA.x) > 0.0005 || Math.abs(_eulerA.z) > 0.0005) {
-      _eulerA.x = 0;
-      _eulerA.z = 0;
+    const fixX = Math.abs(_eulerA.x) > 0.0005 && Math.abs(_eulerA.x) < 0.55;
+    const fixZ = Math.abs(_eulerA.z) > 0.0005 && Math.abs(_eulerA.z) < 0.55;
+    if (fixX || fixZ) {
+      if (fixX) _eulerA.x = 0;
+      if (fixZ) _eulerA.z = 0;
       child.quaternion.setFromEuler(_eulerA);
     }
   }
@@ -270,6 +272,194 @@ function findWheelObject(root: THREE.Object3D, pattern: RegExp): THREE.Object3D 
   return found;
 }
 
+function isBikeUpsideDownAfterPitch(
+  root: THREE.Object3D,
+  frontWheelObj: THREE.Object3D | null,
+  rearWheelObj: THREE.Object3D | null
+): boolean {
+  root.updateMatrixWorld(true);
+  _boxA.setFromObject(root);
+  if (_boxA.isEmpty()) return false;
+  _boxA.getSize(_sizeA);
+  _boxA.getCenter(_centerA);
+
+  if (frontWheelObj && rearWheelObj) {
+    _boxB.setFromObject(frontWheelObj);
+    _boxC.setFromObject(rearWheelObj);
+    if (!_boxB.isEmpty() && !_boxC.isEmpty()) {
+      _boxB.getCenter(_centerB);
+      _boxC.getCenter(_centerC);
+      const avgWheelY = (_centerB.y + _centerC.y) * 0.5;
+      if (avgWheelY > _centerA.y + _sizeA.y * 0.06) {
+        return true;
+      }
+      if (avgWheelY < _centerA.y - _sizeA.y * 0.06) {
+        return false;
+      }
+    }
+  }
+
+  // Geometry fallback: wheels & chassis make the bottom half longer along horizontal axes,
+  // while mirrors & handlebars make the top half wider or shorter.
+  const midY = _centerA.y;
+  let bottomMinZ = Infinity;
+  let bottomMaxZ = -Infinity;
+  let topMinZ = Infinity;
+  let topMaxZ = -Infinity;
+
+  root.traverse((obj) => {
+    if (!(obj as THREE.Mesh).isMesh) return;
+    const mesh = obj as THREE.Mesh;
+    const pos = mesh.geometry?.getAttribute('position');
+    if (!pos) return;
+    const stride = Math.max(1, Math.floor(pos.count / 600));
+    for (let i = 0; i < pos.count; i += stride) {
+      _vertex.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
+      if (_vertex.y <= midY) {
+        if (_vertex.z < bottomMinZ) bottomMinZ = _vertex.z;
+        if (_vertex.z > bottomMaxZ) bottomMaxZ = _vertex.z;
+      } else {
+        if (_vertex.z < topMinZ) topMinZ = _vertex.z;
+        if (_vertex.z > topMaxZ) topMaxZ = _vertex.z;
+      }
+    }
+  });
+
+  const bottomSpanZ = bottomMaxZ > bottomMinZ ? bottomMaxZ - bottomMinZ : 0;
+  const topSpanZ = topMaxZ > topMinZ ? topMaxZ - topMinZ : 0;
+  return topSpanZ > bottomSpanZ + _sizeA.z * 0.08;
+}
+
+function measureBikeErgonomics(container: THREE.Group, spec: BikeSpec): RiderErgonomics {
+  const isDucati = spec.id === 'ducati-sf-v4';
+  const fallback: RiderErgonomics = isDucati
+    ? {
+        seatY: 0.836,
+        seatZ: 0.25,
+        gripX: 0.315,
+        gripY: 0.945,
+        gripZ: -0.415,
+        pegX: 0.22,
+        pegY: 0.39,
+        pegZ: 0.195,
+        torsoCrouchAngle: 0.56,
+      }
+    : {
+        seatY: 0.836,
+        seatZ: 0.25,
+        gripX: 0.275,
+        gripY: 0.9,
+        gripZ: -0.415,
+        pegX: 0.215,
+        pegY: 0.38,
+        pegZ: 0.21,
+        torsoCrouchAngle: 0.72,
+      };
+
+  container.updateMatrixWorld(true);
+
+  let seatMaxY = -Infinity;
+  let seatZSum = 0;
+  let seatCount = 0;
+
+  let maxGripAbsX = 0;
+  const barCandidates: Array<{ absX: number; y: number; z: number }> = [];
+
+  container.traverse((obj) => {
+    if (!(obj as THREE.Mesh).isMesh) return;
+    const mesh = obj as THREE.Mesh;
+    const pos = mesh.geometry?.getAttribute('position');
+    if (!pos) return;
+    const stride = Math.max(1, Math.floor(pos.count / 900));
+    for (let i = 0; i < pos.count; i += stride) {
+      _vertex.fromBufferAttribute(pos, i).applyMatrix4(mesh.matrixWorld);
+
+      // Rider saddle region behind tank & ahead of pillion tail
+      if (
+        _vertex.z >= 0.08 &&
+        _vertex.z <= 0.42 &&
+        Math.abs(_vertex.x) <= 0.14 &&
+        _vertex.y >= 0.58 &&
+        _vertex.y <= 0.98
+      ) {
+        if (_vertex.y > seatMaxY) {
+          seatMaxY = _vertex.y;
+        }
+        if (_vertex.y >= 0.7) {
+          seatZSum += _vertex.z;
+          seatCount += 1;
+        }
+      }
+
+      // Cockpit handlebar grip region (excluding lower winglets and higher mirrors)
+      if (
+        _vertex.z >= -0.58 &&
+        _vertex.z <= -0.24 &&
+        _vertex.y >= 0.78 &&
+        _vertex.y <= 1.04 &&
+        Math.abs(_vertex.x) >= 0.18 &&
+        Math.abs(_vertex.x) <= 0.48
+      ) {
+        const absX = Math.abs(_vertex.x);
+        if (absX > maxGripAbsX) maxGripAbsX = absX;
+        barCandidates.push({ absX, y: _vertex.y, z: _vertex.z });
+      }
+    }
+  });
+
+  const seatY =
+    seatMaxY > 0.65 && seatMaxY < 0.98
+      ? THREE.MathUtils.clamp(seatMaxY, 0.72, 0.92)
+      : fallback.seatY;
+  const seatZ =
+    seatCount > 0
+      ? THREE.MathUtils.clamp(seatZSum / seatCount, 0.16, 0.34)
+      : fallback.seatZ;
+
+  let gripX = fallback.gripX;
+  let gripY = fallback.gripY;
+  let gripZ = fallback.gripZ;
+
+  if (barCandidates.length > 0 && maxGripAbsX >= 0.22) {
+    const outerThreshold = maxGripAbsX - 0.065;
+    let sumX = 0;
+    let sumY = 0;
+    let sumZ = 0;
+    let count = 0;
+    for (const pt of barCandidates) {
+      if (pt.absX >= outerThreshold) {
+        sumX += pt.absX;
+        sumY += pt.y;
+        sumZ += pt.z;
+        count += 1;
+      }
+    }
+    if (count > 0) {
+      gripX = THREE.MathUtils.clamp(sumX / count, 0.23, 0.4);
+      gripY = THREE.MathUtils.clamp(sumY / count, 0.8, 1.04);
+      gripZ = THREE.MathUtils.clamp(sumZ / count, -0.54, -0.26);
+    }
+  }
+
+  const torsoCrouchAngle = THREE.MathUtils.clamp(
+    0.72 - (gripY - 0.9) * 3.1,
+    0.48,
+    0.78
+  );
+
+  return {
+    seatY,
+    seatZ,
+    gripX,
+    gripY,
+    gripZ,
+    pegX: fallback.pegX,
+    pegY: fallback.pegY,
+    pegZ: fallback.pegZ,
+    torsoCrouchAngle,
+  };
+}
+
 function normalizeAndOrientGlbBike(
   rawScene: THREE.Group,
   spec: BikeSpec
@@ -282,8 +472,16 @@ function normalizeAndOrientGlbBike(
   rearWheelNode: THREE.Object3D | null;
 } {
   clearRootTilt(rawScene);
-  rawScene.updateMatrixWorld(true);
-  _boxA.setFromObject(rawScene);
+
+  // Separate pitch alignment (inner) from yaw alignment (outer) so X-pitch & Y-yaw never gimbal-lock
+  const pitchAlignGroup = new THREE.Group();
+  pitchAlignGroup.add(rawScene);
+
+  const yawAlignGroup = new THREE.Group();
+  yawAlignGroup.add(pitchAlignGroup);
+
+  yawAlignGroup.updateMatrixWorld(true);
+  _boxA.setFromObject(yawAlignGroup);
   if (_boxA.isEmpty()) {
     throw new Error('Loaded GLB has empty bounding box.');
   }
@@ -291,29 +489,6 @@ function normalizeAndOrientGlbBike(
   if (_sizeA.lengthSq() < 1e-8) {
     throw new Error('Loaded GLB has zero dimensions.');
   }
-
-  // 1. Align longest horizontal dimension along Z
-  if (_sizeA.x > _sizeA.z * 1.15) {
-    rawScene.rotation.y += Math.PI / 2;
-    rawScene.updateMatrixWorld(true);
-    _boxA.setFromObject(rawScene);
-    _boxA.getSize(_sizeA);
-  }
-
-  // 2. Orient front of motorcycle toward -Z
-  _boxA.getCenter(_centerA);
-  const flip180 = detectForwardOrientationSign(rawScene, _boxA, _sizeA, _centerA);
-  if (flip180) {
-    rawScene.rotation.y += Math.PI;
-    rawScene.updateMatrixWorld(true);
-    _boxA.setFromObject(rawScene);
-    _boxA.getSize(_sizeA);
-  }
-
-  // Guarantee zero X/Z tilt on root after yaw alignment
-  rawScene.rotation.x = 0;
-  rawScene.rotation.z = 0;
-  rawScene.updateMatrixWorld(true);
 
   const frontWheelObj = findWheelObject(
     rawScene,
@@ -324,7 +499,51 @@ function normalizeAndOrientGlbBike(
     /rear.*wheel|wheel.*rear|back.*wheel|wheel.*r\b|rear.*tyre|rear.*tire/i
   );
 
-  // Straighten wheel-to-wheel yaw if needed and level X-pitch if tyre bottoms differ
+  // 0. If the GLB was exported standing vertically on its rear wheel (pitched 90 deg upward like a rocket),
+  // rotate it on the X-axis by +Math.PI / 2 so both wheels rest horizontally on the ground plane.
+  let wheelsStackedVertically = false;
+  if (frontWheelObj && rearWheelObj) {
+    _boxB.setFromObject(frontWheelObj);
+    _boxC.setFromObject(rearWheelObj);
+    if (!_boxB.isEmpty() && !_boxC.isEmpty()) {
+      _boxB.getCenter(_centerB);
+      _boxC.getCenter(_centerC);
+      const wheelSpanY = Math.abs(_centerB.y - _centerC.y);
+      const wheelSpanHoriz = Math.hypot(_centerB.x - _centerC.x, _centerB.z - _centerC.z);
+      wheelsStackedVertically = wheelSpanY > Math.max(wheelSpanHoriz * 1.15, 0.35);
+    }
+  }
+
+  if (_sizeA.y > Math.max(_sizeA.x, _sizeA.z) * 1.12 || wheelsStackedVertically) {
+    pitchAlignGroup.rotation.x = Math.PI / 2;
+    yawAlignGroup.updateMatrixWorld(true);
+    if (isBikeUpsideDownAfterPitch(yawAlignGroup, frontWheelObj, rearWheelObj)) {
+      pitchAlignGroup.rotation.x = -Math.PI / 2;
+    }
+    yawAlignGroup.updateMatrixWorld(true);
+    _boxA.setFromObject(yawAlignGroup);
+    _boxA.getSize(_sizeA);
+  }
+
+  // 1. Align longest horizontal dimension along Z
+  if (_sizeA.x > _sizeA.z * 1.15) {
+    yawAlignGroup.rotation.y += Math.PI / 2;
+    yawAlignGroup.updateMatrixWorld(true);
+    _boxA.setFromObject(yawAlignGroup);
+    _boxA.getSize(_sizeA);
+  }
+
+  // 2. Orient front headlight of motorcycle toward -Z forward
+  _boxA.getCenter(_centerA);
+  const flip180 = detectForwardOrientationSign(yawAlignGroup, _boxA, _sizeA, _centerA);
+  if (flip180) {
+    yawAlignGroup.rotation.y += Math.PI;
+    yawAlignGroup.updateMatrixWorld(true);
+    _boxA.setFromObject(yawAlignGroup);
+    _boxA.getSize(_sizeA);
+  }
+
+  // Straighten wheel-to-wheel yaw if needed and level fine pitch if tyre bottoms differ
   if (frontWheelObj && rearWheelObj) {
     _boxB.setFromObject(frontWheelObj);
     _boxC.setFromObject(rearWheelObj);
@@ -334,8 +553,8 @@ function normalizeAndOrientGlbBike(
       const dz = _centerC.z - _centerB.z;
       const dx = _centerB.x - _centerC.x;
       if (dz > 0.2 && Math.abs(dx) > 0.002) {
-        rawScene.rotation.y += Math.atan2(dx, dz);
-        rawScene.updateMatrixWorld(true);
+        yawAlignGroup.rotation.y += Math.atan2(dx, dz);
+        yawAlignGroup.updateMatrixWorld(true);
         _boxB.setFromObject(frontWheelObj);
         _boxC.setFromObject(rearWheelObj);
         _boxB.getCenter(_centerB);
@@ -345,13 +564,16 @@ function normalizeAndOrientGlbBike(
       const wheelBottomDelta = _boxB.min.y - _boxC.min.y;
       const spanZ = Math.abs(_centerC.z - _centerB.z);
       if (spanZ > 0.2 && Math.abs(wheelBottomDelta) > 0.004) {
-        rawScene.rotation.x = Math.atan2(wheelBottomDelta, spanZ);
-        rawScene.updateMatrixWorld(true);
+        const finePitch = Math.atan2(wheelBottomDelta, spanZ);
+        if (Math.abs(finePitch) < 0.35) {
+          yawAlignGroup.rotation.x += finePitch;
+          yawAlignGroup.updateMatrixWorld(true);
+        }
       }
     }
   }
 
-  _boxA.setFromObject(rawScene);
+  _boxA.setFromObject(yawAlignGroup);
   _boxA.getSize(_sizeA);
 
   // 3. Uniform auto-scale to match real highway motorcycle scale (~2.08 m long, fitting road lanes cleanly)
@@ -364,7 +586,7 @@ function normalizeAndOrientGlbBike(
   }
   const container = new THREE.Group();
   container.rotation.set(0, 0, 0);
-  container.add(rawScene);
+  container.add(yawAlignGroup);
   container.scale.setScalar(scaleFactor);
   container.updateMatrixWorld(true);
 
@@ -427,35 +649,13 @@ function normalizeAndOrientGlbBike(
     }
   }
 
-  const isDucati = spec.id === 'ducati-sf-v4';
-  const ergonomics: RiderErgonomics = isDucati
-    ? {
-        seatY: 0.836,
-        seatZ: 0.25,
-        gripX: 0.315,
-        gripY: 0.945,
-        gripZ: -0.415,
-        pegX: 0.22,
-        pegY: 0.39,
-        pegZ: 0.195,
-        torsoCrouchAngle: 0.56,
-      }
-    : {
-        seatY: 0.836,
-        seatZ: 0.25,
-        gripX: 0.275,
-        gripY: 0.9,
-        gripZ: -0.415,
-        pegX: 0.215,
-        pegY: 0.38,
-        pegZ: 0.21,
-        torsoCrouchAngle: 0.72,
-      };
+  const ergonomics = measureBikeErgonomics(container, spec);
 
   const canSpinDirectly =
-    Math.abs(rawScene.rotation.y) < 0.02 &&
-    Math.abs(rawScene.rotation.x) < 0.02 &&
-    Math.abs(rawScene.rotation.z) < 0.02;
+    Math.abs(pitchAlignGroup.rotation.x) < 0.02 &&
+    Math.abs(yawAlignGroup.rotation.y) < 0.02 &&
+    Math.abs(yawAlignGroup.rotation.x) < 0.02 &&
+    Math.abs(yawAlignGroup.rotation.z) < 0.02;
 
   return {
     container,

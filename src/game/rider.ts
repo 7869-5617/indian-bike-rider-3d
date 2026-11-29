@@ -111,11 +111,11 @@ export function createSportbikeRider(
   });
 
   // --- PELVIS & SEAT CONTACT ---
-  const hipCenterY = ergo.seatY + 0.055;
+  const hipCenterY = ergo.seatY + 0.072;
   const hipCenterZ = ergo.seatZ;
 
   const pelvis = new THREE.Mesh(new THREE.SphereGeometry(0.135, 14, 12), pantsMat);
-  pelvis.scale.set(1.18, 0.76, 1.05);
+  pelvis.scale.set(1.18, 0.74, 1.05);
   pelvis.position.set(0, hipCenterY, hipCenterZ);
   pelvis.castShadow = true;
   group.add(pelvis);
@@ -249,17 +249,17 @@ export function createSportbikeRider(
     addLimbSegment(group, elbow, grip, 0.043, 0.035, jacketMat);
 
     // Racing glove gripping the handlebar grip cleanly
-    const glove = new THREE.Mesh(new THREE.SphereGeometry(0.042, 12, 10), gloveBootMat);
-    glove.scale.set(1.22, 0.82, 0.96);
-    glove.position.copy(grip);
+    const glove = new THREE.Mesh(new THREE.SphereGeometry(0.044, 12, 10), gloveBootMat);
+    glove.scale.set(1.25, 0.84, 1.02);
+    glove.position.set(grip.x, grip.y + 0.01, grip.z);
     glove.castShadow = true;
     group.add(glove);
 
     const knuckleGuard = new THREE.Mesh(
-      new THREE.BoxGeometry(0.052, 0.022, 0.038),
+      new THREE.BoxGeometry(0.054, 0.022, 0.04),
       jacketAccentMat
     );
-    knuckleGuard.position.set(grip.x, grip.y + 0.028, grip.z - 0.008);
+    knuckleGuard.position.set(grip.x, grip.y + 0.036, grip.z - 0.008);
     group.add(knuckleGuard);
   }
 
